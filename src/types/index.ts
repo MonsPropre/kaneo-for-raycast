@@ -59,11 +59,45 @@ interface TaskRelation {
   targetTask: Task;
 }
 
+interface AssignedTask {
+  id: string;
+  projectId: string;
+  number: number;
+  title: string;
+  status: string;
+  statusName: string;
+  statusIcon: string;
+  priority: string;
+  dueDate: string | null;
+  projectName: string;
+  projectSlug: string;
+  projectIcon: string;
+  labels: Array<{ id: string; name: string; color: string }>;
+}
+
+interface AssignedTasksResponse {
+  tasks: AssignedTask[];
+  total: number;
+}
+
 interface Column {
   isFinal: boolean;
   id: string;
   name: string;
   tasks: Task[];
+}
+
+interface ProjectColumn {
+  id: string;
+  projectId: string;
+  name: string;
+  slug: string;
+  position: number;
+  icon: string | null;
+  color: string | null;
+  isFinal: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface ProjectDetail extends Project {
@@ -156,6 +190,7 @@ export type {
   Member,
   UserDetail,
   Column,
+  ProjectColumn,
   Notification,
   CreateTaskFormValues,
   CreateProjectFormValues,
@@ -163,4 +198,6 @@ export type {
   CustomFieldValue,
   CustomFieldFilterValues,
   CustomFieldType,
+  AssignedTask,
+  AssignedTasksResponse,
 };

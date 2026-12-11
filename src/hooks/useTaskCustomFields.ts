@@ -13,7 +13,7 @@ export interface TaskCustomFieldDisplay {
 }
 
 export function useTaskCustomFields(taskId: string, projectId: string) {
-  const api = new KaneoAPI();
+  const api = useMemo(() => new KaneoAPI(), []);
 
   const {
     data: values = [],

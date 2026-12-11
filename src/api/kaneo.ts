@@ -1,7 +1,8 @@
-import { getPreferenceValues } from "@raycast/api";
+import { Cache, getPreferenceValues } from "@raycast/api";
 import type {
   Project,
   ProjectDetail,
+  ProjectColumn,
   Task,
   Notification,
   TaskRelation,
@@ -10,9 +11,20 @@ import type {
   CustomFieldValue,
   CustomFieldFilterValues,
   CustomFieldType,
+  AssignedTask,
+  AssignedTasksResponse,
 } from "../types";
 import { normalizeInstanceUrl } from "../lib/url";
 import { getApiUrl } from "../lib/get-api-url";
+
+const PROJECT_METADATA_TTL_MS = 5 * 60 * 1000;
+const apiCache = new Cache({ namespace: "kaneo-api" });
+const inFlightRequests = new Map<string, Promise<unknown>>();
+
+type CacheEntry<T> = {
+  expiresAt: number;
+  data: T;
+};
 
 export class KaneoAPI {
   private instanceUrl: string;
@@ -28,7 +40,58 @@ export class KaneoAPI {
     this.requestTimeout = Number(prefs.requestTimeout);
   }
 
-  private async request<T>(path: string, init?: RequestInit, timeoutMs = this.requestTimeout): Promise<T> {
+  private cacheKey(path: string): string {
+    return `${this.instanceUrl}::${path}`;
+  }
+
+  private invalidateCache(path: string): void {
+    apiCache.remove(this.cacheKey(path));
+  }
+
+  private async cachedGet<T>(path: string, ttlMs: number): Promise<T> {
+    const key = this.cacheKey(path);
+    const raw = apiCache.get(key);
+    if (raw) {
+      try {
+        const entry = JSON.parse(raw) as CacheEntry<T>;
+        if (typeof entry.expiresAt === "number" && Date.now() < entry.expiresAt) {
+          return entry.data;
+        }
+      } catch {
+        apiCache.remove(key);
+      }
+    }
+
+    const data = await this.request<T>(path);
+    apiCache.set(key, JSON.stringify({ expiresAt: Date.now() + ttlMs, data } satisfies CacheEntry<T>));
+    return data;
+  }
+
+  private request<T>(path: string, init?: RequestInit, timeoutMs = this.requestTimeout): Promise<T> {
+    const method = init?.method ?? "GET";
+    const isDeduplicableGet = method === "GET" && !init;
+    const flightKey = this.cacheKey(path);
+
+    if (isDeduplicableGet) {
+      const existing = inFlightRequests.get(flightKey);
+      if (existing) {
+        return existing as Promise<T>;
+      }
+    }
+
+    const promise = this.executeRequest<T>(path, init, timeoutMs);
+    if (isDeduplicableGet) {
+      inFlightRequests.set(flightKey, promise);
+      promise.finally(() => {
+        if (inFlightRequests.get(flightKey) === promise) {
+          inFlightRequests.delete(flightKey);
+        }
+      });
+    }
+    return promise;
+  }
+
+  private async executeRequest<T>(path: string, init?: RequestInit, timeoutMs = this.requestTimeout): Promise<T> {
     const url = getApiUrl(path);
 
     const controller = new AbortController();
@@ -86,6 +149,10 @@ export class KaneoAPI {
     return this.request<ProjectDetail>(`/api/task/tasks/${projectId}`);
   }
 
+  async getColumns(projectId: string): Promise<ProjectColumn[]> {
+    return this.cachedGet<ProjectColumn[]>(`/api/column/${encodeURIComponent(projectId)}`, PROJECT_METADATA_TTL_MS);
+  }
+
   async getWorkspaceBoard(workspaceId: string): Promise<Array<{ project: Project; columns: Column[] }>> {
     const projects = await this.getProjects(workspaceId);
     return Promise.all(
@@ -94,8 +161,6 @@ export class KaneoAPI {
           const detail = await this.getProjectTasks(project.id.toString());
           return { project, columns: detail?.data?.columns ?? detail?.columns ?? [] };
         } catch (error) {
-          // One project failing must not break the whole overview — skip it and
-          // keep the tasks from the other projects.
           console.error(`Kaneo: skipping project "${project.name}" — failed to load its tasks:`, error);
           return { project, columns: [] as Column[] };
         }
@@ -104,19 +169,35 @@ export class KaneoAPI {
   }
 
   async getTask(taskId: string): Promise<Task> {
-    const relations = await this.request<TaskRelation[]>(`/api/task-relation/${taskId}`);
+    const [relations, task] = await Promise.all([
+      this.request<TaskRelation[]>(`/api/task-relation/${taskId}`),
+      this.request<Task>(`/api/task/${taskId}`),
+    ]);
     const parentTasks = relations
       .filter((relation) => relation.targetTaskId === taskId && relation.relationType === "subtask")
       .map((relation) => relation.sourceTask);
     const subTasks = relations
       .filter((relation) => relation.sourceTaskId === taskId && relation.relationType === "subtask")
       .map((relation) => relation.targetTask);
-    const task = await this.request<Task>(`/api/task/${taskId}`);
     return {
       ...task,
       parentTasks,
       subTasks,
     };
+  }
+
+  async getAssignedTasks(workspaceId: string): Promise<AssignedTask[]> {
+    const res = await this.request<AssignedTasksResponse>(
+      `/api/task/assigned?workspaceId=${encodeURIComponent(workspaceId)}`,
+    );
+    return res?.tasks ?? [];
+  }
+
+  async getAssignedCount(workspaceId: string): Promise<number> {
+    const res = await this.request<AssignedTasksResponse>(
+      `/api/task/assigned?workspaceId=${encodeURIComponent(workspaceId)}`,
+    );
+    return res?.total ?? res?.tasks?.length ?? 0;
   }
 
   async createProject(body: { name: string; slug: string; icon: string }): Promise<Project> {
@@ -166,9 +247,11 @@ export class KaneoAPI {
   }
 
   async deleteProject(projectId: number): Promise<void> {
-    return this.request<void>(`/api/project/${projectId}?workspaceId=${this.workspaceId}`, {
+    await this.request<void>(`/api/project/${projectId}?workspaceId=${this.workspaceId}`, {
       method: "DELETE",
     });
+    this.invalidateCache(`/api/column/${encodeURIComponent(String(projectId))}`);
+    this.invalidateCache(`/api/custom-field/project/${projectId}`);
   }
 
   async getNotifications(): Promise<Notification[]> {
@@ -190,7 +273,7 @@ export class KaneoAPI {
   // ---------- Custom fields ----------
 
   async getCustomFields(projectId: string): Promise<CustomFieldDefinition[]> {
-    return this.request<CustomFieldDefinition[]>(`/api/custom-field/project/${projectId}`);
+    return this.cachedGet<CustomFieldDefinition[]>(`/api/custom-field/project/${projectId}`, PROJECT_METADATA_TTL_MS);
   }
 
   async getProjectCustomFieldValues(projectId: string): Promise<CustomFieldValue[]> {
@@ -213,30 +296,38 @@ export class KaneoAPI {
     defaultValue?: unknown;
     options?: string[];
   }): Promise<CustomFieldDefinition> {
-    return this.request<CustomFieldDefinition>("/api/custom-field", {
+    const created = await this.request<CustomFieldDefinition>("/api/custom-field", {
       method: "POST",
       body: JSON.stringify(body),
     });
+    this.invalidateCache(`/api/custom-field/project/${body.projectId}`);
+    return created;
   }
 
   async updateCustomField(
     fieldId: string,
     body: { name?: string; required?: boolean; defaultValue?: unknown; options?: string[] },
   ): Promise<CustomFieldDefinition> {
-    return this.request<CustomFieldDefinition>(`/api/custom-field/${fieldId}`, {
+    const updated = await this.request<CustomFieldDefinition>(`/api/custom-field/${fieldId}`, {
       method: "PUT",
       body: JSON.stringify(body),
     });
+    if (updated?.projectId) {
+      this.invalidateCache(`/api/custom-field/project/${updated.projectId}`);
+    }
+    return updated;
   }
 
   async reorderCustomFields(
     projectId: string,
     fields: Array<{ id: string; position: number }>,
   ): Promise<CustomFieldDefinition[]> {
-    return this.request<CustomFieldDefinition[]>(`/api/custom-field/reorder/${projectId}`, {
+    const reordered = await this.request<CustomFieldDefinition[]>(`/api/custom-field/reorder/${projectId}`, {
       method: "PUT",
       body: JSON.stringify({ fields }),
     });
+    this.invalidateCache(`/api/custom-field/project/${projectId}`);
+    return reordered;
   }
 
   async setCustomFieldValue(taskId: string, fieldId: string, value: unknown): Promise<CustomFieldValue> {
@@ -247,8 +338,12 @@ export class KaneoAPI {
   }
 
   async deleteCustomField(fieldId: string): Promise<CustomFieldDefinition> {
-    return this.request<CustomFieldDefinition>(`/api/custom-field/${fieldId}`, {
+    const deleted = await this.request<CustomFieldDefinition>(`/api/custom-field/${fieldId}`, {
       method: "DELETE",
     });
+    if (deleted?.projectId) {
+      this.invalidateCache(`/api/custom-field/project/${deleted.projectId}`);
+    }
+    return deleted;
   }
 }

@@ -1,5 +1,10 @@
 import { Color, Keyboard } from "@raycast/api";
-import type { Task, Column, ProjectDetail } from "../types";
+import type { Column, ProjectDetail } from "../types";
+
+export type Sortable = {
+  dueDate?: string | null;
+  priority?: string | null;
+};
 
 export function formatDate(date: string | null) {
   if (!date) return "N/A";
@@ -62,19 +67,19 @@ export const rankIn = (order: string[], value: string): number => {
 
 const priorityOrder = ["urgent", "high", "medium", "low", "no-priority"];
 
-export const comparePriority = (a: Task, b: Task): number =>
+export const comparePriority = (a: Sortable, b: Sortable): number =>
   rankIn(priorityOrder, a.priority || "no-priority") - rankIn(priorityOrder, b.priority || "no-priority");
 
-export const compareDueDate = (a: Task, b: Task): number => {
+export const compareDueDate = (a: Sortable, b: Sortable): number => {
   if (!a.dueDate && !b.dueDate) return 0;
   if (!a.dueDate) return 1;
   if (!b.dueDate) return -1;
   return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
 };
 
-export const sortTasksByPriority = (tasks: Task[]) => [...tasks].sort(comparePriority);
+export const sortTasksByPriority = <T extends Sortable>(tasks: T[]): T[] => [...tasks].sort(comparePriority);
 
-export const sortTasksByDueDate = (tasks: Task[]) => [...tasks].sort(compareDueDate);
+export const sortTasksByDueDate = <T extends Sortable>(tasks: T[]): T[] => [...tasks].sort(compareDueDate);
 
 export const dueDateColor = (date: string): Color => {
   const today = new Date();
